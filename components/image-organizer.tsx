@@ -235,10 +235,33 @@ export function ImageOrganizer() {
       }
 
       const response = await fetch("/api/save", { method: "POST", body: formData })
-      const data = await response.json()
+      const responseText = await response.text()
+      const contentType = response.headers.get("content-type") || ""
+      let data: CollectionManifest | { error?: string } | null = null
+
+      if (responseText) {
+        try {
+          data = JSON.parse(responseText) as CollectionManifest | { error?: string }
+        } catch {
+          data = null
+        }
+      }
 
       if (!response.ok) {
-        throw new Error(data.error || "Falha ao salvar.")
+        const apiError = data && "error" in data ? data.error : undefined
+        const responseType = contentType.includes("text/html")
+          ? "HTML"
+          : contentType || "conteúdo desconhecido"
+        throw new Error(
+          apiError ||
+            `A rota /api/save retornou ${responseType} (status ${response.status}) em vez de uma resposta JSON. Verifique a proteção do preview da Vercel e as variáveis de ambiente do R2.`,
+        )
+      }
+
+      if (!data || !contentType.includes("application/json")) {
+        throw new Error(
+          `A rota /api/save retornou ${contentType || "conteúdo não identificado"} (status ${response.status}) em vez de JSON. Verifique se o preview da Vercel está protegido.`,
+        )
       }
 
       setManifest(data as CollectionManifest)
@@ -246,7 +269,7 @@ export function ImageOrganizer() {
       setMessage(
         folderGroups.length > 0
           ? `${filesToSave.length} imagens de ${folderGroups.length} códigos foram salvas no R2, em ordem por código.`
-          : `${data.count} imagens salvas no R2 na ordem final.`,
+          : `${(data as CollectionManifest).count} imagens salvas no R2 na ordem final.`,
       )
     } catch (error) {
       setStatus("error")

@@ -17,20 +17,50 @@ import { DEFAULT_COLLECTION_ID, type CollectionManifest, type ManifestEntry } fr
 export const runtime = "nodejs"
 export const maxDuration = 60
 
-/** Remove todos os objetos existentes sob o prefixo da coleção. */
+/** Remove todos os objetos existentes sob o prefixo informado. */
 async function clearCollection(prefix: string) {
   const client = getR2Client()
-  const list = await client.send(
-    new ListObjectsV2Command({ Bucket: R2_BUCKET, Prefix: `${prefix}/` }),
-  )
-  const objects = (list.Contents ?? []).map((o) => ({ Key: o.Key! })).filter((o) => o.Key)
-  if (objects.length === 0) return
-  await client.send(
-    new DeleteObjectsCommand({
-      Bucket: R2_BUCKET,
-      Delete: { Objects: objects },
-    }),
-  )
+  let continuationToken: string | undefined
+
+  do {
+    const list = await client.send(
+      new ListObjectsV2Command({
+        Bucket: R2_BUCKET,
+        Prefix: `${prefix}/`,
+        ContinuationToken: continuationToken,
+      }),
+    )
+
+    const objects = (list.Contents ?? []).map((object) => ({ Key: object.Key! })).filter((object) => object.Key)
+
+    if (objects.length > 0) {
+      await client.send(
+        new DeleteObjectsCommand({
+          Bucket: R2_BUCKET,
+          Delete: { Objects: objects },
+        }),
+      )
+    }
+
+    continuationToken = list.IsTruncated ? list.NextContinuationToken : undefined
+  } while (continuationToken)
+}
+
+function sanitizePathSegment(value: string) {
+  const sanitized = value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^[_./-]+|[_./-]+$/g, "")
+
+  return sanitized || "SEM-CODIGO"
+}
+
+function numericBase(name: string) {
+  const baseName = name.split("/").pop() ?? name
+  const match = baseName.match(/^(\d+)\.(jpe?g|png|webp|avif|gif)$/i)
+  return match ? match[1] : null
 }
 
 export async function POST(request: Request) {
@@ -47,75 +77,135 @@ export async function POST(request: Request) {
   try {
     const formData = await request.formData()
     const collectionId = (formData.get("collectionId") as string) || DEFAULT_COLLECTION_ID
-    const files = formData.getAll("files").filter((f): f is File => f instanceof File)
-    const originalNames = formData.getAll("originalNames").map((n) => String(n))
+    const files = formData.getAll("files").filter((file): file is File => file instanceof File)
+    const originalNames = formData.getAll("originalNames").map((name) => String(name))
+    const folderCodes = formData.getAll("folderCodes").map((code) => String(code).trim())
 
     if (files.length === 0) {
       return NextResponse.json({ error: "Nenhum arquivo enviado." }, { status: 400 })
     }
 
-    // A ordem de chegada (upload / grade) JÁ é a ordem final. NÃO ordenamos
-    // nada aqui: sem sort por nome, data, tamanho ou id. O array é usado
-    // exatamente como veio.
-    const paired = files.map((file, i) => ({
-      file,
-      originalName: originalNames[i] ?? file.name,
-    }))
-
-    // Se TODOS os arquivos já vierem numerados (1.jpg, 2.jpg, ...), o número
-    // original é preservado como nome final. Caso contrário, renumeramos pela
-    // posição na ordem de upload.
-    const numericBase = (name: string) => {
-      const m = name.match(/^(\d+)\.(jpe?g|png|webp)$/i)
-      return m ? m[1] : null
-    }
-    const allAlreadyNumbered = paired.every((p) => numericBase(p.originalName) !== null)
-
     const prefix = collectionPrefix(collectionId)
     const client = getR2Client()
-
-    // Zera a coleção para que a nova ordem seja a única válida.
-    await clearCollection(prefix)
-
     const savedAt = new Date().toISOString()
-    const entries: ManifestEntry[] = []
 
-    for (let i = 0; i < paired.length; i++) {
-      // Se já numerado: o número do PRÓPRIO arquivo é o nome final E a ordem.
-      // Assim o conteúdo nunca é remapeado — 1.jpg continua sendo o arquivo 1.
-      // Se não numerado: usa a posição de upload (sem reordenar).
-      const uploadPosition = i + 1
-      const baseNumber = allAlreadyNumbered
-        ? numericBase(paired[i].originalName)!
-        : String(uploadPosition)
-      const order = allAlreadyNumbered ? Number(baseNumber) : uploadPosition
-      const finalName = `${baseNumber}.jpg`
-      const key = `${prefix}/${finalName}`
+    const hasFolderCodes = folderCodes.some(Boolean)
 
-      const inputBuffer = Buffer.from(await paired[i].file.arrayBuffer())
-      // Força .jpg sempre, independente do formato original.
-      const jpgBuffer = await sharp(inputBuffer)
-        .rotate() // respeita orientação EXIF
-        .jpeg({ quality: 90 })
-        .toBuffer()
+    if (!hasFolderCodes) {
+      const paired = files.map((file, index) => ({
+        file,
+        originalName: originalNames[index] ?? file.name,
+      }))
+
+      const allAlreadyNumbered = paired.every((pair) => numericBase(pair.originalName) !== null)
+
+      await clearCollection(prefix)
+
+      const entries: ManifestEntry[] = []
+
+      for (let index = 0; index < paired.length; index++) {
+        const uploadPosition = index + 1
+        const baseNumber = allAlreadyNumbered
+          ? numericBase(paired[index].originalName)!
+          : String(uploadPosition)
+        const order = allAlreadyNumbered ? Number(baseNumber) : uploadPosition
+        const finalName = `${baseNumber}.jpg`
+        const key = `${prefix}/${finalName}`
+
+        const inputBuffer = Buffer.from(await paired[index].file.arrayBuffer())
+        const jpgBuffer = await sharp(inputBuffer).rotate().jpeg({ quality: 90 }).toBuffer()
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: R2_BUCKET,
+            Key: key,
+            Body: jpgBuffer,
+            ContentType: "image/jpeg",
+          }),
+        )
+
+        entries.push({
+          original_name: paired[index].originalName,
+          final_name: finalName,
+          image_order: order,
+          is_main: order === 1,
+          created_at: savedAt,
+          url: publicUrlFor(key),
+        })
+      }
+
+      const manifest: CollectionManifest = {
+        collection_id: collectionId,
+        saved_at: savedAt,
+        count: entries.length,
+        entries,
+      }
 
       await client.send(
         new PutObjectCommand({
           Bucket: R2_BUCKET,
-          Key: key,
-          Body: jpgBuffer,
-          ContentType: "image/jpeg",
+          Key: `${prefix}/manifest.json`,
+          Body: JSON.stringify(manifest, null, 2),
+          ContentType: "application/json",
         }),
       )
 
-      entries.push({
-        original_name: paired[i].originalName,
-        final_name: finalName,
-        image_order: order,
-        is_main: order === 1,
-        created_at: savedAt,
-        url: publicUrlFor(key),
+      return NextResponse.json(manifest)
+    }
+
+    const groups = new Map<string, Array<{ file: File; originalName: string }>>()
+
+    files.forEach((file, index) => {
+      const rawCode = folderCodes[index] || "SEM-CODIGO"
+      const code = sanitizePathSegment(rawCode)
+
+      if (!groups.has(code)) groups.set(code, [])
+      groups.get(code)!.push({
+        file,
+        originalName: originalNames[index] ?? file.name,
       })
+    })
+
+    const entries: ManifestEntry[] = []
+    let globalOrder = 0
+
+    for (const [code, group] of groups) {
+      const codePrefix = `${prefix}/${code}`
+      await clearCollection(codePrefix)
+
+      const allAlreadyNumbered = group.every((item) => numericBase(item.originalName) !== null)
+
+      for (let index = 0; index < group.length; index++) {
+        const uploadPosition = index + 1
+        const baseNumber = allAlreadyNumbered
+          ? numericBase(group[index].originalName)!
+          : String(uploadPosition)
+        const imageOrder = allAlreadyNumbered ? Number(baseNumber) : uploadPosition
+        const finalName = `${baseNumber}.jpg`
+        const key = `${codePrefix}/${finalName}`
+
+        const inputBuffer = Buffer.from(await group[index].file.arrayBuffer())
+        const jpgBuffer = await sharp(inputBuffer).rotate().jpeg({ quality: 90 }).toBuffer()
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: R2_BUCKET,
+            Key: key,
+            Body: jpgBuffer,
+            ContentType: "image/jpeg",
+          }),
+        )
+
+        globalOrder += 1
+        entries.push({
+          original_name: group[index].originalName,
+          final_name: `${code}/${finalName}`,
+          image_order: globalOrder,
+          is_main: imageOrder === 1,
+          created_at: savedAt,
+          url: publicUrlFor(key),
+        })
+      }
     }
 
     const manifest: CollectionManifest = {
@@ -125,7 +215,6 @@ export async function POST(request: Request) {
       entries,
     }
 
-    // Persiste a ordem final oficial para exportações futuras.
     await client.send(
       new PutObjectCommand({
         Bucket: R2_BUCKET,
@@ -137,7 +226,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json(manifest)
   } catch (error) {
-    console.error("[v0] Erro ao salvar no R2:", error)
+    console.error("[brk-link] Erro ao salvar no R2:", error)
     const message = error instanceof Error ? error.message : "Erro desconhecido ao salvar."
     return NextResponse.json({ error: message }, { status: 500 })
   }
